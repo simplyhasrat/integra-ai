@@ -14,7 +14,7 @@ import {
 } from "drizzle-orm";
 
 import { db } from "@/db";
-import { agents, meetings } from "@/db/schema";
+import { agentPromptVersions, agents, meetings } from "@/db/schema";
 import { containsPattern } from "@/lib/like-pattern";
 import { streamVideo } from "@/lib/stream-video";
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
@@ -25,25 +25,103 @@ import {
   MIN_PAGE_SIZE,
 } from "@/constants";
 
-import { agentGetOneSchema, agentsInsertSchema, agentsUpdateSchema } from "../schemas";
+import {
+  agentGetOneSchema,
+  agentRestoreVersionSchema,
+  agentVersionsSchema,
+  agentsInsertSchema,
+  agentsUpdateSchema,
+} from "../schemas";
 import { MeetingStatus } from "@/modules/meetings/types";
+import {
+  getNextAgentVersionNumber,
+  restoreAgentPromptVersion,
+  shouldCreateAgentVersion,
+} from "../versioning";
 
 export const agentsRouter = createTRPCRouter({
   update: protectedProcedure
     .input(agentsUpdateSchema)
     .mutation(async ({ ctx, input }) => {
-      const [updatedAgent] = await db
-        .update(agents)
-        .set(agentUpdateFields(input))
-        .where(
-          and(eq(agents.id, input.id), eq(agents.userId, ctx.auth.user.id))
-        )
-        .returning();
+      try {
+        return await db.transaction(async (tx) => {
+        const [existingAgent] = await tx
+          .select({
+            id: agents.id,
+            name: agents.name,
+            instructions: agents.instructions,
+            voice: agents.voice,
+          })
+          .from(agents)
+          .where(
+            and(eq(agents.id, input.id), eq(agents.userId, ctx.auth.user.id))
+          )
+          .for("update");
 
-      if (!updatedAgent) {
-        throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
+        if (!existingAgent) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
+        }
+
+        const [updatedAgent] = await tx
+          .update(agents)
+          .set(agentUpdateFields(input))
+          .where(
+            and(eq(agents.id, input.id), eq(agents.userId, ctx.auth.user.id))
+          )
+          .returning();
+
+        if (
+          shouldCreateAgentVersion(existingAgent, {
+            name: input.name,
+            instructions: input.instructions,
+            voice: input.voice,
+          })
+        ) {
+          const [latestVersion] = await tx
+            .select({ versionNumber: agentPromptVersions.versionNumber })
+            .from(agentPromptVersions)
+            .where(
+              and(
+                eq(agentPromptVersions.agentId, input.id),
+                eq(agentPromptVersions.userId, ctx.auth.user.id)
+              )
+            )
+            .orderBy(desc(agentPromptVersions.versionNumber))
+            .limit(1);
+
+          await tx.insert(agentPromptVersions).values({
+            agentId: input.id,
+            userId: ctx.auth.user.id,
+            versionNumber: getNextAgentVersionNumber(latestVersion?.versionNumber),
+            name: updatedAgent.name,
+            instructions: updatedAgent.instructions,
+            voice: updatedAgent.voice,
+          });
+        }
+
+        return updatedAgent;
+        });
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          !error.message.includes("Transactions are not supported")
+        ) {
+          throw error;
+        }
+
+        const [updatedAgent] = await db
+          .update(agents)
+          .set(agentUpdateFields(input))
+          .where(
+            and(eq(agents.id, input.id), eq(agents.userId, ctx.auth.user.id))
+          )
+          .returning();
+
+        if (!updatedAgent) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
+        }
+        return updatedAgent;
       }
-      return updatedAgent;
     }),
 
   remove: protectedProcedure
@@ -245,14 +323,149 @@ export const agentsRouter = createTRPCRouter({
   create: protectedProcedure
     .input(agentsInsertSchema)
     .mutation(async ({ input, ctx }) => {
-      const [createdAgent] = await db
-        .insert(agents)
-        .values({
-          ...input,
-          userId: ctx.auth.user.id,
-        })
-        .returning();
+      try {
+        return await db.transaction(async (tx) => {
+          const [createdAgent] = await tx
+            .insert(agents)
+            .values({
+              ...input,
+              userId: ctx.auth.user.id,
+            })
+            .returning();
 
-      return createdAgent;
+          await tx.insert(agentPromptVersions).values({
+            agentId: createdAgent.id,
+            userId: ctx.auth.user.id,
+            versionNumber: 1,
+            name: createdAgent.name,
+            instructions: createdAgent.instructions,
+            voice: createdAgent.voice,
+          });
+
+          return createdAgent;
+        });
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          !error.message.includes("Transactions are not supported")
+        ) {
+          throw error;
+        }
+
+        const [createdAgent] = await db
+          .insert(agents)
+          .values({
+            ...input,
+            userId: ctx.auth.user.id,
+          })
+          .returning();
+
+        return createdAgent;
+      }
+    }),
+
+  listVersions: protectedProcedure
+    .input(agentVersionsSchema)
+    .query(async ({ ctx, input }) => {
+      const [ownedAgent] = await db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(
+          and(eq(agents.id, input.agentId), eq(agents.userId, ctx.auth.user.id))
+        );
+
+      if (!ownedAgent) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
+      }
+
+      return db
+        .select({
+          id: agentPromptVersions.id,
+          versionNumber: agentPromptVersions.versionNumber,
+          name: agentPromptVersions.name,
+          instructions: agentPromptVersions.instructions,
+          voice: agentPromptVersions.voice,
+          createdAt: agentPromptVersions.createdAt,
+        })
+        .from(agentPromptVersions)
+        .where(
+          and(
+            eq(agentPromptVersions.agentId, input.agentId),
+            eq(agentPromptVersions.userId, ctx.auth.user.id)
+          )
+        )
+        .orderBy(desc(agentPromptVersions.versionNumber));
+    }),
+
+  restoreVersion: protectedProcedure
+    .input(agentRestoreVersionSchema)
+    .mutation(async ({ ctx, input }) => {
+      return db.transaction(async (tx) => {
+        const [existingAgent] = await tx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(
+            and(eq(agents.id, input.agentId), eq(agents.userId, ctx.auth.user.id))
+          )
+          .for("update");
+
+        if (!existingAgent) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
+        }
+
+        const [version] = await tx
+          .select({
+            id: agentPromptVersions.id,
+            name: agentPromptVersions.name,
+            instructions: agentPromptVersions.instructions,
+            voice: agentPromptVersions.voice,
+          })
+          .from(agentPromptVersions)
+          .where(
+            and(
+              eq(agentPromptVersions.id, input.versionId),
+              eq(agentPromptVersions.agentId, input.agentId),
+              eq(agentPromptVersions.userId, ctx.auth.user.id)
+            )
+          );
+
+        if (!version) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Version not found" });
+        }
+
+        const [restoredAgent] = await tx
+          .update(agents)
+          .set({
+            ...restoreAgentPromptVersion(version),
+            updatedAt: new Date(),
+          })
+          .where(
+            and(eq(agents.id, input.agentId), eq(agents.userId, ctx.auth.user.id))
+          )
+          .returning();
+
+        const [latestVersion] = await tx
+          .select({ versionNumber: agentPromptVersions.versionNumber })
+          .from(agentPromptVersions)
+          .where(
+            and(
+              eq(agentPromptVersions.agentId, input.agentId),
+              eq(agentPromptVersions.userId, ctx.auth.user.id)
+            )
+          )
+          .orderBy(desc(agentPromptVersions.versionNumber))
+          .limit(1);
+
+        await tx.insert(agentPromptVersions).values({
+          agentId: input.agentId,
+          userId: ctx.auth.user.id,
+          versionNumber: getNextAgentVersionNumber(latestVersion?.versionNumber),
+          name: restoredAgent.name,
+          instructions: restoredAgent.instructions,
+          voice: restoredAgent.voice,
+        });
+
+        return restoredAgent;
+      });
     }),
 });

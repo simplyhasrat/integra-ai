@@ -94,6 +94,32 @@ export const agents = pgTable("agents", {
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
 
+export const agentPromptVersions = pgTable(
+  "agent_prompt_versions",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => nanoid()),
+    agentId: text("agent_id")
+      .notNull()
+      .references(() => agents.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    versionNumber: integer("version_number").notNull(),
+    name: text("name").notNull(),
+    instructions: text("instructions").notNull(),
+    voice: text("voice").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("agent_prompt_versions_agent_version_idx").on(
+      table.agentId,
+      table.versionNumber
+    ),
+  ]
+);
+
 export const meetingStatus = pgEnum("meeting_status", [
   "upcoming",
   "active",
